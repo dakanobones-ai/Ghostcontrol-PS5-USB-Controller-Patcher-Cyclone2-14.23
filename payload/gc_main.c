@@ -19,8 +19,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <dirent.h>
 #include <fcntl.h>
-#include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -53,12 +54,24 @@
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
+static int g_log_udp = -1;   /* hang-safe mirror: every line also goes to UDP 3233 */
 
 void ghostpad_status_log_reset(void) {
     pthread_mutex_lock(&g_log_lock);
     if (g_log_fd >= 0) { close(g_log_fd); g_log_fd = -1; }
+    if (g_log_udp >= 0) { close(g_log_udp); g_log_udp = -1; }
     mkdir(LOG_DIR, 0755);
     g_log_fd = open(LOG_PATH, O_WRONLY|O_CREAT|O_TRUNC, 0600);
+    g_log_udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_log_udp >= 0) {
+        int on = 1;
+        setsockopt(g_log_udp, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(3233);
+        dst.sin_addr.s_addr = inet_addr("255.255.255.255");
+    }
     pthread_mutex_unlock(&g_log_lock);
 }
 
@@ -72,6 +85,15 @@ void ghostpad_status_log(const char *fmt, ...) {
         size_t n = strnlen(buf, sizeof(buf));
         write(g_log_fd, buf, n);
         if (n && buf[n-1] != '\n') write(g_log_fd, "\n", 1);
+    }
+    if (g_log_udp >= 0) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(3233);
+        dst.sin_addr.s_addr = inet_addr("255.255.255.255");
+        sendto(g_log_udp, buf, strnlen(buf, sizeof(buf)), 0,
+               (struct sockaddr*)&dst, sizeof(dst));
     }
     pthread_mutex_unlock(&g_log_lock);
 }
@@ -260,148 +282,89 @@ static void *vdi_inject_thread(void *arg) {
 #define PID_SWITCH  0x2009u
 #define VID_XBOX    0x045eu
 #define PID_XBOX    0x02eau
+#define PID_XBOX_SERIES 0x0b12u
 #define VID_GAMESIR 0x3537u
 #define PID_GAMESIR 0x100bu
 
-static const char *UGEN_PATHS[] = {
-    "/dev/ugen2.2","/dev/ugen2.3","/dev/ugen2.4","/dev/ugen2.5",
-    "/dev/ugen2.6","/dev/ugen2.7","/dev/ugen2.8","/dev/ugen2.9",
-    "/dev/ugen1.2","/dev/ugen0.2","/dev/ugen0.3",
-};
-#define N_UGEN_PATHS ((int)(sizeof(UGEN_PATHS)/sizeof(UGEN_PATHS[0])))
+#define MAX_UGEN_PATHS 32
+static char g_ugen_paths[MAX_UGEN_PATHS][32];
+static int  g_n_ugen_paths = 0;
 
-/* Probe one ugen2.x path to identify controller type.
- * Returns 1 with vid/pid set, 0 if not a known controller.
- * Skips non-ugen2 paths (not on external USB bus). */
-static int probe_one_path(const char *path, uint16_t *out_vid, uint16_t *out_pid) {
-    if (strncmp(path, "/dev/ugen2.", 11) != 0) return 0;
+/* Enumerate the real /dev/ugen* nodes. Bus/index assignment varies with
+ * firmware and port, so a fixed "external bus" list can miss devices. */
+static void enumerate_ugen_paths(void) {
+    g_n_ugen_paths = 0;
+    DIR *d = opendir("/dev");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && g_n_ugen_paths < MAX_UGEN_PATHS) {
+            unsigned bus, address;
+            char suffix;
+            if (sscanf(de->d_name, "ugen%u.%u%c", &bus, &address, &suffix) != 2 ||
+                address < 2 || address > 127) continue;
+            snprintf(g_ugen_paths[g_n_ugen_paths], sizeof(g_ugen_paths[0]),
+                     "/dev/ugen%u.%u", bus, address);
+            g_n_ugen_paths++;
+        }
+        closedir(d);
+    }
+}
 
-    int fd = open(path, O_RDWR|O_NONBLOCK);
+static const char *controller_name(uint16_t vid, uint16_t pid) {
+    if (vid == VID_GAMESIR && pid == PID_GAMESIR) return "GameSir Cyclone 2";
+    if (vid == VID_SWITCH && pid == PID_SWITCH) return "Nintendo Switch Pro / 8BitDo";
+    if (vid == VID_NATIVE && pid == PID_NATIVE) return "8BitDo Native";
+    if (vid == VID_XBOX && pid == PID_XBOX) return "Xbox One S";
+    if (vid == VID_XBOX && pid == PID_XBOX_SERIES) return "Xbox Series";
+    return NULL;
+}
+
+/* An endpoint layout is not enough to identify a protocol. Read cached
+ * descriptors before opening endpoints or detaching any driver. */
+static int read_usb_identity(int fd, uint16_t *vid, uint16_t *pid) {
+    struct usb_device_descriptor desc = {0};
+    if (ioctl(fd, USB_GET_DEVICE_DESC, &desc) == 0 && UGETW(desc.idVendor) != 0) {
+        *vid = UGETW(desc.idVendor);
+        *pid = UGETW(desc.idProduct);
+        return 1;
+    }
+
+    struct usb_device_info info = {0};
+    if ((ioctl(fd, USB_DEVICEINFO, &info) == 0 && info.udi_vendorNo != 0) ||
+        (ioctl(fd, USB_GET_DEVICEINFO, &info) == 0 && info.udi_vendorNo != 0)) {
+        *vid = info.udi_vendorNo;
+        *pid = info.udi_productNo;
+        return 1;
+    }
+    return 0;
+}
+
+static int probe_one_path(const char *path, uint16_t *vid, uint16_t *pid) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return 0;
-
-    uint16_t dev_vid = 0, dev_pid = 0;
-
-    /* ── Try VID/PID detection BEFORE USB_FS_INIT ────────────────────── */
-    /* USB_FS_INIT puts the device into bulk/interrupt transfer mode,
-     * which may block descriptor ioctls. Try them first. */
-
-    /* Method 1: USB_GET_DEVICE_DESC (raw USB descriptor, most reliable) */
-    {
-        struct usb_device_descriptor ddesc;
-        memset(&ddesc, 0, sizeof(ddesc));
-        if (ioctl(fd, USB_GET_DEVICE_DESC, &ddesc) == 0) {
-            dev_vid = UGETW(ddesc.idVendor);
-            dev_pid = UGETW(ddesc.idProduct);
-            gp_log("probe: %s M1(GET_DEVICE_DESC) VID=0x%04x PID=0x%04x\n", path, dev_vid, dev_pid);
-        }
-    }
-
-    /* Method 2: USB_DEVICEINFO (ioctl #4, IOWR) */
-    if (dev_vid == 0) {
-        struct usb_device_info di;
-        memset(&di, 0, sizeof(di));
-        if (ioctl(fd, USB_DEVICEINFO, &di) == 0 && di.udi_vendorNo != 0) {
-            dev_vid = di.udi_vendorNo;
-            dev_pid = di.udi_productNo;
-            gp_log("probe: %s M2(DEVICEINFO) VID=0x%04x PID=0x%04x\n", path, dev_vid, dev_pid);
-        }
-    }
-
-    /* Method 3: USB_GET_DEVICEINFO (ioctl #112, IOR) */
-    if (dev_vid == 0) {
-        struct usb_device_info di;
-        memset(&di, 0, sizeof(di));
-        if (ioctl(fd, USB_GET_DEVICEINFO, &di) == 0 && di.udi_vendorNo != 0) {
-            dev_vid = di.udi_vendorNo;
-            dev_pid = di.udi_productNo;
-            gp_log("probe: %s M3(GET_DEVICEINFO) VID=0x%04x PID=0x%04x\n", path, dev_vid, dev_pid);
-        }
-    }
-
-    /* Method 4: USB_DO_REQUEST — raw GET_DESCRIPTOR control transfer */
-    if (dev_vid == 0) {
-        uint8_t desc_buf[18];
-        struct usb_ctl_request ucr;
-        memset(&ucr, 0, sizeof(ucr));
-        memset(desc_buf, 0, sizeof(desc_buf));
-        ucr.ucr_data = desc_buf;
-        ucr.ucr_flags = 0;
-        ucr.ucr_request.bmRequestType = 0x80; /* Device-to-host, standard, device */
-        ucr.ucr_request.bRequest = 6;         /* GET_DESCRIPTOR */
-        USETW(ucr.ucr_request.wValue, 0x0100); /* Descriptor type 1 (DEVICE), index 0 */
-        USETW(ucr.ucr_request.wIndex, 0);
-        USETW(ucr.ucr_request.wLength, 18);
-        if (ioctl(fd, USB_DO_REQUEST, &ucr) == 0 && ucr.ucr_actlen >= 10) {
-            dev_vid = (uint16_t)(desc_buf[8] | (desc_buf[9] << 8));
-            dev_pid = (uint16_t)(desc_buf[10] | (desc_buf[11] << 8));
-            gp_log("probe: %s M4(DO_REQUEST) VID=0x%04x PID=0x%04x\n", path, dev_vid, dev_pid);
-        }
-    }
-
-    /* ── Match by VID/PID if we got one ─────────────────────────────── */
-    if (dev_vid != 0) {
-        if (dev_vid == VID_GAMESIR && dev_pid == PID_GAMESIR) {
-            gp_log("probe: %s → GameSir Cyclone 2\n", path);
-            *out_vid = VID_GAMESIR; *out_pid = PID_GAMESIR;
-            close(fd); return 1;
-        }
-        if (dev_vid == VID_SWITCH && dev_pid == PID_SWITCH) {
-            gp_log("probe: %s → Nintendo (by VID/PID)\n", path);
-            *out_vid = VID_SWITCH; *out_pid = PID_SWITCH;
-            close(fd); return 1;
-        }
-        if ((dev_vid == VID_XBOX && dev_pid == PID_XBOX) ||
-            (dev_vid == 0x057eu)) {
-            /* 8BitDo in Switch mode also uses VID 0x057E */
-            gp_log("probe: %s → Xbox/Nintendo (by VID/PID)\n", path);
-            *out_vid = dev_vid; *out_pid = dev_pid;
-            close(fd); return 1;
-        }
-        /* Unknown VID/PID — log and continue to endpoint probe */
-        gp_log("probe: %s VID=0x%04x PID=0x%04x — unknown\n", path, dev_vid, dev_pid);
-    }
-
-    /* ── Endpoint-based fallback (needs USB_FS_INIT) ────────────────── */
-    struct usb_fs_endpoint ep;
-    struct usb_fs_init ini;
-    struct usb_fs_uninit u;
-    memset(&ep,0,sizeof(ep)); memset(&ini,0,sizeof(ini));
-    ini.pEndpoints=&ep; ini.ep_index_max=1;
-    if (ioctl(fd,USB_FS_INIT,&ini)!=0) { close(fd); return 0; }
-
-    int ii=0; ioctl(fd,USB_IFACE_DRIVER_DETACH,&ii);
-    ii=1;     ioctl(fd,USB_IFACE_DRIVER_DETACH,&ii);
-    ii=2;     ioctl(fd,USB_IFACE_DRIVER_DETACH,&ii);
-
-    int found = 0;
-    struct usb_fs_open po;
-    memset(&po,0,sizeof(po)); po.ep_index=0; po.max_bufsize=64; po.max_frames=1;
-
-    /* Nintendo: ep=0x81, maxpkt=64 */
-    po.ep_no=0x81;
-    if (ioctl(fd,USB_FS_OPEN,&po)==0 && po.max_packet_length==64) {
-        gp_log("probe: %s ep=0x81 mpkt=%u → Nintendo (endpoint)\n", path,(unsigned)po.max_packet_length);
-        struct usb_fs_close pc; memset(&pc,0,sizeof(pc)); pc.ep_index=0; ioctl(fd,USB_FS_CLOSE,&pc);
-        *out_vid=VID_SWITCH; *out_pid=PID_SWITCH;
-        found = 1;
-        goto done;
-    }
-
-    /* Xbox One: ep=0x82, maxpkt in (0,64] */
-    memset(&po,0,sizeof(po)); po.ep_index=0; po.max_bufsize=64; po.max_frames=1;
-    po.ep_no=0x82;
-    if (ioctl(fd,USB_FS_OPEN,&po)==0 && po.max_packet_length>0 && po.max_packet_length<=64) {
-        gp_log("probe: %s ep=0x82 mpkt=%u → Xbox One (endpoint)\n", path,(unsigned)po.max_packet_length);
-        struct usb_fs_close pc; memset(&pc,0,sizeof(pc)); pc.ep_index=0; ioctl(fd,USB_FS_CLOSE,&pc);
-        *out_vid=VID_XBOX; *out_pid=PID_XBOX;
-        found = 1;
-        goto done;
-    }
-
-done:
-    memset(&u,0,sizeof(u)); ioctl(fd,USB_FS_UNINIT,&u);
+    int found = read_usb_identity(fd, vid, pid);
     close(fd);
     return found;
+}
+
+/* Revalidate on the reader's fd because a hot-plug or mode change can
+ * reuse the device path after the manager's probe. */
+static int open_controller(const char *path, uint16_t vid, uint16_t pid) {
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        gp_log("USB open %s failed: errno=%d\n", path, errno);
+        return -1;
+    }
+
+    uint16_t current_vid = 0, current_pid = 0;
+    if (!read_usb_identity(fd, &current_vid, &current_pid) ||
+        current_vid != vid || current_pid != pid) {
+        gp_log("USB identity changed at %s: expected %04x:%04x, got %04x:%04x\n",
+               path, vid, pid, current_vid, current_pid);
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 /* ── Create VDA and force_bind for a slot ─────────────────────────────── */
@@ -460,6 +423,8 @@ static void *usb_hid_thread(void *arg) {
     char dev_path[32]; memcpy(dev_path, targ->dev_path, sizeof(dev_path));
     uint16_t vid = targ->vid, pid = targ->pid;
     free(targ);
+    const int is_xbox = vid == VID_XBOX;
+    const int is_gamesir = vid == VID_GAMESIR;
 
     struct usb_fs_endpoint eps[2];
     struct usb_fs_init     init;
@@ -478,14 +443,14 @@ static void *usb_hid_thread(void *arg) {
            slot, dev_path, vid, pid);
 
     /* ── Xbox One: single-pass ─────────────────────────────────────────── */
-    if (pid == PID_XBOX) {
-        fd = open(dev_path, O_RDWR);
-        if (fd < 0) { gp_log("slot[%d] Xbox open fail errno=%d\n", slot, errno); goto exit_slot; }
+    if (is_xbox) {
+        fd = open_controller(dev_path, vid, pid);
+        if (fd < 0) goto exit_slot;
 
         { int ii; for(ii=0;ii<4;ii++){int i2=ii; ioctl(fd,USB_IFACE_DRIVER_DETACH,&i2);} }
         usleep(120000); /* hub settle: give USB hub time to propagate detach */
         memset(eps,0,sizeof(eps)); memset(&init,0,sizeof(init));
-        init.pEndpoints=eps; init.ep_index_max=4;
+        init.pEndpoints=eps; init.ep_index_max=sizeof(eps)/sizeof(eps[0]);
         if (ioctl(fd,USB_FS_INIT,&init)!=0){
             gp_log("slot[%d] Xbox FS_INIT fail errno=%d\n",slot,errno);
             close(fd); goto exit_slot;
@@ -518,16 +483,16 @@ static void *usb_hid_thread(void *arg) {
     /* ── GameSir Cyclone 2 (XInput): Xbox One-style init ──────────────── */
     /* The GameSir in XInput mode uses a vendor-specific interface (not HID).
      * Must DETACH before FS_INIT — same pattern as Xbox One. */
-    if (pid == PID_GAMESIR) {
-        fd = open(dev_path, O_RDWR);
-        if (fd < 0) { gp_log("slot[%d] GameSir open fail errno=%d\n", slot, errno); goto exit_slot; }
+    if (is_gamesir) {
+        fd = open_controller(dev_path, vid, pid);
+        if (fd < 0) goto exit_slot;
 
         /* Detach ALL interfaces first (vendor-specific + HID) */
         { int ii; for(ii=0;ii<4;ii++){int i2=ii; ioctl(fd,USB_IFACE_DRIVER_DETACH,&i2);} }
         usleep(120000); /* hub settle — critical for PS5 USB stack */
 
         memset(eps,0,sizeof(eps)); memset(&init,0,sizeof(init));
-        init.pEndpoints=eps; init.ep_index_max=4;
+        init.pEndpoints=eps; init.ep_index_max=sizeof(eps)/sizeof(eps[0]);
         if (ioctl(fd,USB_FS_INIT,&init)!=0){
             gp_log("slot[%d] GameSir FS_INIT fail errno=%d\n",slot,errno);
             close(fd); goto exit_slot;
@@ -573,8 +538,8 @@ static void *usb_hid_thread(void *arg) {
     }
 
     /* ── Nintendo: two-pass ────────────────────────────────────────────── */
-    fd = open(dev_path, O_RDWR);
-    if (fd < 0) { gp_log("slot[%d] open fail errno=%d\n", slot, errno); goto exit_slot; }
+    fd = open_controller(dev_path, vid, pid);
+    if (fd < 0) goto exit_slot;
 
     memset(eps,0,sizeof(eps)); memset(&init,0,sizeof(init));
     init.pEndpoints=eps; init.ep_index_max=1;
@@ -595,8 +560,8 @@ static void *usb_hid_thread(void *arg) {
      * (real Switch Pro is claimed by PS5 native HID driver after probe releases it) */
     { int detach_try;
       for (detach_try = 0; detach_try < 5; detach_try++) {
-        fd = open(dev_path, O_RDWR);
-        if (fd < 0) { gp_log("slot[%d] reopen fail attempt %d\n",slot,detach_try); goto exit_slot; }
+        fd = open_controller(dev_path, vid, pid);
+        if (fd < 0) goto exit_slot;
         { int i0=0,i1=1,i2=2;
           ioctl(fd,USB_IFACE_DRIVER_DETACH,&i0);
           ioctl(fd,USB_IFACE_DRIVER_DETACH,&i1);
@@ -641,7 +606,7 @@ static void *usb_hid_thread(void *arg) {
     }
 
 main_loop: ;
-    int hs_state = (pid==PID_XBOX || pid==PID_GAMESIR) ? HS_STREAMING : HS_WAIT_81_01;
+    int hs_state = HS_WAIT_81_01;
     uint8_t nintendo_seq = 1;
 
     while (1) {
@@ -689,9 +654,9 @@ main_loop: ;
         ScePadData pad; memset(&pad,0,sizeof(pad)); pad.quat.w=1.0f;
         int injected = 0;
 
-        if (pid == PID_XBOX) {
+        if (is_xbox) {
             injected = xbox_handle_packet(fd, eps, buf, len, &pad);
-        } else if (pid == PID_GAMESIR) {
+        } else if (is_gamesir) {
             injected = xbox360_handle_packet(fd, eps, buf, len, &pad);
         } else {
             injected = nintendo_handle_packet(fd, eps, buf, len, &hs_state, &nintendo_seq, &pad);
@@ -752,11 +717,9 @@ static void *controller_manager_thread(void *arg) {
     gp_log("Manager thread started (MAX_SLOTS=%d)\n", MAX_SLOTS);
 
     while (1) {
-        for (int i = 0; i < N_UGEN_PATHS; i++) {
-            const char *path = UGEN_PATHS[i];
-
-            /* Skip non-external-bus paths */
-            if (strncmp(path, "/dev/ugen2.", 11) != 0) continue;
+        enumerate_ugen_paths();
+        for (int i = 0; i < g_n_ugen_paths; i++) {
+            const char *path = g_ugen_paths[i];
 
             /* Serialize assignment: if a controller is still awaiting the user's
              * button press to confirm its dialog, do not start another one. */
@@ -777,6 +740,9 @@ static void *controller_manager_thread(void *arg) {
             uint16_t vid=0, pid=0;
             if (!probe_one_path(path, &vid, &pid)) continue;
 
+            const char *name = controller_name(vid, pid);
+            if (!name) continue;
+
             /* Find free slot */
             int slot = -1;
             pthread_mutex_lock(&g_slot_lock);
@@ -790,13 +756,8 @@ static void *controller_manager_thread(void *arg) {
                 continue;
             }
 
-            const char *name =
-                (vid==VID_SWITCH  && pid==PID_SWITCH)  ? "Nintendo Switch Pro / 8BitDo" :
-                (vid==VID_NATIVE  && pid==PID_NATIVE)  ? "8BitDo Native" :
-                (vid==VID_XBOX    && pid==PID_XBOX)    ? "Xbox One S" :
-                (vid==VID_GAMESIR && pid==PID_GAMESIR) ? "GameSir Cyclone 2" : "Unknown";
-
-            gp_log("manager: %s at %s → slot[%d]\n", name, path, slot);
+            gp_log("manager: %s (%04x:%04x) at %s → slot[%d]\n",
+                   name, vid, pid, path, slot);
             notify("Ghostcontrol: %s detected — assign user on screen", name);
 
             /* Claim the slot path before VDA so manager skips it if we retry.
@@ -828,14 +789,7 @@ static void *controller_manager_thread(void *arg) {
             g_slots[slot].handle       = handle;
             g_slots[slot].vdi_ready    = 1;
             g_slots[slot].inject_count = 0;
-            memset(&g_slots[slot].last_pad, 0, sizeof(ScePadData));
-            g_slots[slot].last_pad.leftStick.x  = 128;
-            g_slots[slot].last_pad.leftStick.y  = 128;
-            g_slots[slot].last_pad.rightStick.x = 128;
-            g_slots[slot].last_pad.rightStick.y = 128;
-            g_slots[slot].last_pad.quat.w       = 1.0f;
-            g_slots[slot].last_pad.connected    = 1;
-            g_slots[slot].has_data     = 1;
+            g_slots[slot].has_data     = 0;
             pthread_mutex_unlock(&g_slot_lock);
             pthread_mutex_unlock(&g_slots[slot].pad_lock);
 
@@ -915,19 +869,24 @@ static void elevate_credentials(void) {
 int main(void) {
     int32_t userId=-1, fgUser=-1; int ret;
 
+    /* Hold the lock for the lifetime of the process. A saved PID from an
+     * earlier boot may now belong to an unrelated process. */
+    mkdir(LOG_DIR, 0755);
+    int pid_fd = open(PID_PATH, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (pid_fd < 0 || flock(pid_fd, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "Ghostcontrol: cannot lock %s: %s\n", PID_PATH, strerror(errno));
+        if (pid_fd >= 0) close(pid_fd);
+        return 1;
+    }
+
     ghostpad_status_log_reset();
     gp_log("Ghost-Control v5 starting — %d slots\n", MAX_SLOTS);
     notify("Ghostcontrol by StonedModder — plug in controllers now");
 
-    /* Kill previous instance */
-    { int pfd=open(PID_PATH,O_RDONLY);
-      if(pfd>=0){char pb[16]={0};read(pfd,pb,15);close(pfd);
-        pid_t old=(pid_t)atoi(pb);
-        if(old>0&&old!=getpid()){gp_log("Killing prev pid=%d\n",old);kill(old,SIGTERM);usleep(600000);}
-      }
-      int pfd2=open(PID_PATH,O_WRONLY|O_CREAT|O_TRUNC,0600);
-      if(pfd2>=0){char pb[16];snprintf(pb,sizeof(pb),"%d",getpid());write(pfd2,pb,strlen(pb));close(pfd2);}
-    }
+    char pid_text[16];
+    int pid_len = snprintf(pid_text, sizeof(pid_text), "%d", getpid());
+    if (ftruncate(pid_fd, 0) < 0 || write(pid_fd, pid_text, pid_len) != pid_len)
+        gp_log("could not write PID file\n");
 
     /* Init slots */
     for (int s = 0; s < MAX_SLOTS; s++) {
@@ -953,11 +912,6 @@ int main(void) {
 
     ret=scePadInit(); gp_log("scePadInit: 0x%08x\n", ret);
     ret=scePadSetProcessPrivilege(1); gp_log("scePadSetProcessPrivilege: 0x%08x\n", ret);
-
-    /* Clean up any orphaned VDA devices */
-    for (int dh=0; dh<64; dh++) {
-        if (scePadVirtualDeviceDeleteDevice(dh)==0) gp_log("deleteDevice(%d)\n", dh);
-    }
 
     /* Start klog capture thread first — must be running before any VDA call */
     pthread_t klog_tid;

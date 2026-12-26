@@ -1,4 +1,8 @@
-# Ghostcontrol (PS5 USB Controller Patcher)
+# Ghostcontrol (PS5 USB Controller Patcher) 14.23
+
+> **PS5 firmware 14.23:** Tested with a GameSir Cyclone 2 dongle in XInput mode (`3537:100b`) alongside a wireless DualSense. Ghostcontrol now discovers controllers across USB buses and checks their exact USB IDs before taking control. This fixes missed dongles and prevents unrelated devices from being mistaken for gamepads. Startup also no longer kills processes using saved PIDs or indiscriminately removes virtual pads.
+>
+> For 14.23, build the [PS5 Payload SDK from source at `dfcd88c`](https://github.com/ps5-payload-dev/sdk/commit/dfcd88c). The v0.50 release ZIP predates 14.23 support.
 
 A PlayStation 5 payload that enables third-party USB and 2.4GHz wireless dongle controllers on jailbroken PS5 consoles. It reads raw USB HID / XInput reports from connected controllers and injects them into a virtual DualSense controller via the PS5's `scePadVirtualDeviceInsertData` (VDI) subsystem.
 
