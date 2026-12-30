@@ -283,8 +283,8 @@ static void *vdi_inject_thread(void *arg) {
 #define VID_XBOX    0x045eu
 #define PID_XBOX    0x02eau
 #define PID_XBOX_SERIES 0x0b12u
-#define VID_GAMESIR 0x3537u
-#define PID_GAMESIR 0x100bu
+#define VID_GAMESIR 0x146b
+#define PID_GAMESIR 0x0609
 
 #define MAX_UGEN_PATHS 32
 static char g_ugen_paths[MAX_UGEN_PATHS][32];
