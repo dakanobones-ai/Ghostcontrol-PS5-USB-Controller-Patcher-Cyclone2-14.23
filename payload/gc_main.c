@@ -285,6 +285,9 @@ static void *vdi_inject_thread(void *arg) {
 #define PID_XBOX_SERIES 0x0b12u
 #define VID_GAMESIR 0x146b
 #define PID_GAMESIR 0x0609
+#define VID_NACON_PS4 0x146bu
+#define PID_NACON_PS4 0x0d06u
+
 
 #define MAX_UGEN_PATHS 32
 static char g_ugen_paths[MAX_UGEN_PATHS][32];
@@ -416,6 +419,50 @@ typedef struct {
     char     dev_path[32];
     uint16_t vid, pid;
 } usb_thread_arg_t;
+
+static void parse_ps4(const uint8_t *b, ScePadData *o) {
+    /* Standard PS4 USB HID report (Report ID 0x01) */
+    uint8_t b5 = b[5], b6 = b[6], b7 = b[7];
+    uint32_t btn = 0;
+
+    /* D-pad hat switch (low nibble of byte 5: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW) */
+    uint8_t hat = b5 & 0x0F;
+    if (hat == 0 || hat == 1 || hat == 7) btn |= SCE_PAD_BUTTON_UP;
+    if (hat == 1 || hat == 2 || hat == 3) btn |= SCE_PAD_BUTTON_RIGHT;
+    if (hat == 3 || hat == 4 || hat == 5) btn |= SCE_PAD_BUTTON_DOWN;
+    if (hat == 5 || hat == 6 || hat == 7) btn |= SCE_PAD_BUTTON_LEFT;
+
+    /* Face buttons (high nibble of byte 5) */
+    if (b5 & 0x10) btn |= SCE_PAD_BUTTON_SQUARE;
+    if (b5 & 0x20) btn |= SCE_PAD_BUTTON_CROSS;
+    if (b5 & 0x40) btn |= SCE_PAD_BUTTON_CIRCLE;
+    if (b5 & 0x80) btn |= SCE_PAD_BUTTON_TRIANGLE;
+
+    /* Shoulders, triggers, Share/Options, L3/R3 (byte 6) */
+    if (b6 & 0x01) btn |= SCE_PAD_BUTTON_L1;
+    if (b6 & 0x02) btn |= SCE_PAD_BUTTON_R1;
+    if (b6 & 0x04) btn |= SCE_PAD_BUTTON_L2;
+    if (b6 & 0x08) btn |= SCE_PAD_BUTTON_R2;
+    if (b6 & 0x10) btn |= SCE_PAD_BUTTON_CREATE;
+    if (b6 & 0x20) btn |= SCE_PAD_BUTTON_OPTIONS;
+    if (b6 & 0x40) btn |= SCE_PAD_BUTTON_L3;
+    if (b6 & 0x80) btn |= SCE_PAD_BUTTON_R3;
+
+    /* PS button & Touchpad click (byte 7) */
+    if (b7 & 0x01) btn |= SCE_PAD_BUTTON_PS;
+    if (b7 & 0x02) btn |= SCE_PAD_BUTTON_TOUCH_PAD;
+
+    o->buttons = btn;
+    o->leftStick.x  = b[1];
+    o->leftStick.y  = b[2];
+    o->rightStick.x = b[3];
+    o->rightStick.y = b[4];
+    o->analogButtons.l2 = b[8];
+    o->analogButtons.r2 = b[9];
+    o->connected = 1;
+    o->quat.w = 1.0f;
+}
+
 
 static void *usb_hid_thread(void *arg) {
     usb_thread_arg_t *targ = (usb_thread_arg_t *)arg;
