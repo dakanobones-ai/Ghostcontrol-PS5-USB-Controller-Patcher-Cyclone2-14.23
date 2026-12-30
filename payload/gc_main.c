@@ -315,6 +315,7 @@ static void enumerate_ugen_paths(void) {
 
 static const char *controller_name(uint16_t vid, uint16_t pid) {
     if (vid == VID_GAMESIR && pid == PID_GAMESIR) return "GameSir Cyclone 2";
+    if (vid == VID_NACON_PS4 && pid == PID_NACON_PS4) return "Nacon Asymmetric PS4";
     if (vid == VID_SWITCH && pid == PID_SWITCH) return "Nintendo Switch Pro / 8BitDo";
     if (vid == VID_NATIVE && pid == PID_NATIVE) return "8BitDo Native";
     if (vid == VID_XBOX && pid == PID_XBOX) return "Xbox One S";
@@ -471,7 +472,9 @@ static void *usb_hid_thread(void *arg) {
     uint16_t vid = targ->vid, pid = targ->pid;
     free(targ);
     const int is_xbox = vid == VID_XBOX;
-    const int is_gamesir = vid == VID_GAMESIR;
+    const int is_nacon = (vid == VID_NACON_PS4 && pid == PID_NACON_PS4);
+    const int is_gamesir = (vid == VID_GAMESIR) || is_nacon;
+
 
     struct usb_fs_endpoint eps[2];
     struct usb_fs_init     init;
@@ -703,6 +706,10 @@ main_loop: ;
 
         if (is_xbox) {
             injected = xbox_handle_packet(fd, eps, buf, len, &pad);
+        } else if (is_nacon) {
+            if (buf[0] == 0x01 && len >= 10) {
+                parse_ps4(buf, &pad);
+                injected = 1;
         } else if (is_gamesir) {
             injected = xbox360_handle_packet(fd, eps, buf, len, &pad);
         } else {
