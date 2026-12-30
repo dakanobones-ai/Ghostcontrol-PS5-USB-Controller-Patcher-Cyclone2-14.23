@@ -707,14 +707,13 @@ main_loop: ;
         if (is_xbox) {
             injected = xbox_handle_packet(fd, eps, buf, len, &pad);
         } else if (is_nacon) {
-            if (buf[0] == 0x01 && len >= 10) {
-                parse_ps4(buf, &pad);
-                injected = 1;
+            if (buf[0] == 0x01 && len >= 10) { parse_ps4(buf, &pad); injected = 1; }
         } else if (is_gamesir) {
             injected = xbox360_handle_packet(fd, eps, buf, len, &pad);
         } else {
             injected = nintendo_handle_packet(fd, eps, buf, len, &hs_state, &nintendo_seq, &pad);
         }
+
 
         if (injected > 0) {
             usb_ready_notified = 1;
