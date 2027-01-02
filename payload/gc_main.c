@@ -286,7 +286,7 @@ static void *vdi_inject_thread(void *arg) {
 #define VID_GAMESIR 0x146b
 #define PID_GAMESIR 0x0609
 #define VID_NACON_PS4 0x146bu
-#define PID_NACON_PS4 0x0d06u
+#define PID_NACON_PS4 0x0609u
 
 
 #define MAX_UGEN_PATHS 32
@@ -473,7 +473,7 @@ static void *usb_hid_thread(void *arg) {
     free(targ);
     const int is_xbox = vid == VID_XBOX;
     const int is_nacon = (vid == VID_NACON_PS4 && pid == PID_NACON_PS4);
-    const int is_gamesir = (vid == VID_GAMESIR) || is_nacon;
+    const int is_gamesir = (vid == VID_GAMESIR && pid == PID_GAMESIR && !is_nacon);
 
 
     struct usb_fs_endpoint eps[2];
@@ -529,6 +529,47 @@ static void *usb_hid_thread(void *arg) {
         xbox_gip_handshake(fd, eps);
         goto main_loop;
     }
+
+        if (is_nacon) {
+        fd = open_controller(dev_path, vid, pid);
+        if (fd < 0) goto exit_slot;
+
+        int iface = 0;
+        if (ioctl(fd, USB_IFACE_DRIVER_DETACH, &iface) != 0)
+            gp_log("slot[%d] Nacon interface 0 detach errno=%d\n", slot, errno);
+
+        memset(eps, 0, sizeof(eps));
+        memset(&init, 0, sizeof(init));
+        init.pEndpoints = eps;
+        init.ep_index_max = 1;
+        if (ioctl(fd, USB_FS_INIT, &init) != 0) {
+            gp_log("slot[%d] Nacon FS_INIT fail errno=%d\n", slot, errno);
+            close(fd);
+            fd = -1;
+            goto exit_slot;
+        }
+
+        memset(&fs_open, 0, sizeof(fs_open));
+        fs_open.ep_index = 0;
+        fs_open.ep_no = 0x81;
+        fs_open.max_bufsize = 64;
+        fs_open.max_frames = 1;
+        if (ioctl(fd, USB_FS_OPEN, &fs_open) != 0) {
+            gp_log("slot[%d] Nacon IN ep=0x81 fail errno=%d\n", slot, errno);
+            goto uninit_exit;
+        }
+        gp_log("slot[%d] Nacon IN ep=0x81 ok maxpkt=%u\n", slot, (unsigned)fs_open.max_packet_length);
+
+        buffers[0] = buf;
+        lengths[0] = 64;
+        eps[0].ppBuffer = buffers;
+        eps[0].pLength = lengths;
+        eps[0].nFrames = 1;
+        eps[0].timeout = 50;
+        eps[0].flags = USB_FS_FLAG_SINGLE_SHORT_OK | USB_FS_FLAG_MULTI_SHORT_OK;
+        goto main_loop;
+    }
+
 
     /* ── GameSir Cyclone 2 (XInput): Xbox One-style init ──────────────── */
     /* The GameSir in XInput mode uses a vendor-specific interface (not HID).
@@ -666,38 +707,55 @@ main_loop: ;
         eps[0].aFrames=0; eps[0].status=0;
 
         memset(&start,0,sizeof(start)); start.ep_index=0;
-        if (ioctl(fd,USB_FS_START,&start)!=0) {
-            if (errno==EBUSY){
-                memset(&stop,0,sizeof(stop)); stop.ep_index=0; ioctl(fd,USB_FS_STOP,&stop);
+        if (ioctl(fd, USB_FS_START, &start) != 0) {
+            int start_errno = errno;
+            if (start_errno == EBUSY) {
+                memset(&stop, 0, sizeof(stop)); stop.ep_index = 0; ioctl(fd, USB_FS_STOP, &stop);
                 usleep(5000);
-            } else if (errno==ENXIO||errno==ENOTTY){
-                gp_log("slot[%d] START errno=%d — device gone\n",slot,errno); goto reinit;
+            } else if (start_errno == ENXIO || start_errno == ENOTTY) {
+                gp_log("slot[%d] START errno=%d — device gone\n", slot, start_errno);
+                goto reinit;
+            } else if (is_nacon) {
+                gp_log("slot[%d] Nacon START retry errno=%d\n", slot, start_errno);
+                usleep(5000);
             } else {
-                gp_log("slot[%d] START fatal errno=%d\n",slot,errno); goto reinit;
+                gp_log("slot[%d] START fatal errno=%d\n", slot, start_errno);
+                goto reinit;
             }
             continue;
         }
 
-        int ok=0, cerr=0;
+        int ok = 0, cerr = 0, complete_status = 0;
         while (1) {
-            memset(&complete,0,sizeof(complete)); complete.ep_index=0;
-            if (ioctl(fd,USB_FS_COMPLETE,&complete)==0){ok=1;break;}
-            cerr=errno;
-            if (cerr==ENXIO||cerr==ENOTTY||cerr==EBADF){
-                gp_log("slot[%d] COMPLETE errno=%d — gone\n",slot,cerr);
+            memset(&complete, 0, sizeof(complete)); complete.ep_index = 0;
+            if (ioctl(fd, USB_FS_COMPLETE, &complete) == 0) {
+                ok = 1;
+                complete_status = eps[0].status;
+                break;
+            }
+            cerr = errno;
+            if (cerr == ENXIO || cerr == ENOTTY || cerr == EBADF) {
+                gp_log("slot[%d] COMPLETE errno=%d — gone\n", slot, cerr);
                 goto reinit;
             }
-            if (cerr!=EBUSY) {
-                gp_log("slot[%d] COMPLETE errno=%d\n",slot,cerr);
+            if (cerr != EBUSY) {
+                if (!is_nacon) gp_log("slot[%d] COMPLETE errno=%d\n", slot, cerr);
                 break;
             }
             usleep(1000);
         }
-        if(!ok){
-            memset(&stop,0,sizeof(stop)); stop.ep_index=0; ioctl(fd,USB_FS_STOP,&stop);
+        if (!ok) {
+            memset(&stop, 0, sizeof(stop)); stop.ep_index = 0; ioctl(fd, USB_FS_STOP, &stop);
+            if (is_nacon) usleep(5000);
             continue;
         }
-        if(lengths[0]<1) continue;
+        if (is_nacon && complete_status != 0) {
+            memset(&stop, 0, sizeof(stop)); stop.ep_index = 0; ioctl(fd, USB_FS_STOP, &stop);
+            usleep(5000);
+            continue;
+        }
+        if (lengths[0] < 1) continue;
+
 
         uint32_t len = lengths[0];
 
